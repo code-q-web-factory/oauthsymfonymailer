@@ -24,6 +24,9 @@ class Office365OAuthTokenProvider
     public const SCOPE = 'https://outlook.office365.com/.default';
     public const GRANT_TYPE = 'client_credentials';
     public const CACHE_KEY = 'CodeQ_OAuthSymfonyMailer_TokenCache';
+    public const TOKEN_CACHE_ENTRY = 'access_token';
+    // Generous margin against clock skew between this server and Azure AD
+    public const EXPIRY_SAFETY_MARGIN_SECONDS = 300;
 
     /**
      * @Flow\InjectConfiguration(path="office365OAuthTokenProvider.tenant")
@@ -88,21 +91,42 @@ class Office365OAuthTokenProvider
      */
     public function getToken(): string
     {
-        $cacheKey = 'access_token';
-        $token = $this->cache->get($cacheKey);
+        $token = $this->cache->get(self::TOKEN_CACHE_ENTRY);
         if (is_string($token) && $token !== '') {
             return $token;
         }
 
+        return $this->getFreshToken();
+    }
+
+    /**
+     * Discards any cached token and fetches a new one, e.g. after the SMTP
+     * server rejected the cached token before its expiry.
+     */
+    public function getFreshToken(): string
+    {
+        $this->invalidateToken();
+
         [$token, $ttl] = $this->fetchToken();
-        // store with a safety margin
-        try {
-            $this->cache->set($cacheKey, $token, [], max(1, $ttl - 30));
-        } catch (Exception $e) {
-            // do not fail if caching doesn't work
+        $cacheTtl = $ttl - self::EXPIRY_SAFETY_MARGIN_SECONDS;
+        if ($cacheTtl > 0) {
+            try {
+                $this->cache->set(self::TOKEN_CACHE_ENTRY, $token, [], $cacheTtl);
+            } catch (Exception $e) {
+                // do not fail if caching doesn't work
+            }
         }
 
         return $token;
+    }
+
+    public function invalidateToken(): void
+    {
+        try {
+            $this->cache->remove(self::TOKEN_CACHE_ENTRY);
+        } catch (Exception $e) {
+            // do not fail if the cache doesn't work
+        }
     }
 
     /**
@@ -137,9 +161,12 @@ class Office365OAuthTokenProvider
         }
 
         $token = (string)$data['access_token'];
+        if ($token === '') {
+            throw OAuthTokenResponseException::emptyAccessToken();
+        }
         $expiresIn = isset($data['expires_in']) ? (int)$data['expires_in'] : 3600;
 
-        return [$token, $expiresIn];
+        return [$token, max(0, $expiresIn)];
     }
 
     private function ensureSuccessfulResponse(ResponseInterface $response): void

@@ -77,7 +77,7 @@ class Office365OAuthTokenProviderTest extends TestCase
         $response->method('getStatusCode')->willReturn(200);
         $response->method('getBody')->willReturn($this->psr17Factory->createStream(json_encode([
             'access_token' => 'new_token',
-            'expires_in' => 120,
+            'expires_in' => 3600,
         ])));
 
         $this->httpClient->expects($this->once())
@@ -90,18 +90,67 @@ class Office365OAuthTokenProviderTest extends TestCase
             }))
             ->willReturn($response);
 
-        // Expect cache set with ttl-30
         $this->cache->expects($this->once())
             ->method('set')
             ->with(
                 'access_token',
                 'new_token',
                 $this->isType('array'),
-                $this->equalTo(90) // 120 - 30 safety margin
+                $this->equalTo(3600 - Office365OAuthTokenProvider::EXPIRY_SAFETY_MARGIN_SECONDS)
             );
 
         $provider = $this->createProvider();
         $this->assertSame('new_token', $provider->getToken());
+    }
+
+    public function testGetTokenDoesNotCacheTokenExpiringWithinSafetyMargin(): void
+    {
+        $this->cache->method('get')->willReturn(null);
+
+        $response = $this->createMock(ResponseInterface::class);
+        $response->method('getStatusCode')->willReturn(200);
+        $response->method('getBody')->willReturn($this->psr17Factory->createStream(json_encode([
+            'access_token' => 'short_lived_token',
+            'expires_in' => Office365OAuthTokenProvider::EXPIRY_SAFETY_MARGIN_SECONDS,
+        ])));
+        $this->httpClient->method('sendRequest')->willReturn($response);
+
+        $this->cache->expects($this->never())->method('set');
+
+        $provider = $this->createProvider();
+        $this->assertSame('short_lived_token', $provider->getToken());
+    }
+
+    public function testGetFreshTokenInvalidatesCacheAndFetches(): void
+    {
+        $this->cache->expects($this->never())->method('get');
+        $this->cache->expects($this->once())->method('remove')->with('access_token');
+
+        $response = $this->createMock(ResponseInterface::class);
+        $response->method('getStatusCode')->willReturn(200);
+        $response->method('getBody')->willReturn($this->psr17Factory->createStream(json_encode([
+            'access_token' => 'fresh_token',
+            'expires_in' => 3600,
+        ])));
+        $this->httpClient->expects($this->once())->method('sendRequest')->willReturn($response);
+
+        $this->cache->expects($this->once())
+            ->method('set')
+            ->with('access_token', 'fresh_token', $this->isType('array'), $this->isType('int'));
+
+        $provider = $this->createProvider();
+        $this->assertSame('fresh_token', $provider->getFreshToken());
+    }
+
+    public function testInvalidateTokenSwallowsCacheErrors(): void
+    {
+        $this->cache->expects($this->once())
+            ->method('remove')
+            ->willThrowException(new \Neos\Cache\Exception('cache broken'));
+
+        $provider = $this->createProvider();
+        $provider->invalidateToken();
+        $this->addToAssertionCount(1);
     }
 
     public function testFetchTokenMakesRequestAndParsesResponse(): void
@@ -164,5 +213,41 @@ class Office365OAuthTokenProviderTest extends TestCase
         $this->expectException(\CodeQ\OAuthSymfonyMailer\Exception\OAuthTokenResponseException::class);
         $this->expectExceptionMessage('missing access_token');
         $provider->fetchToken();
+    }
+
+    public function testFetchTokenThrowsWhenAccessTokenEmpty(): void
+    {
+        $response = $this->createMock(ResponseInterface::class);
+        $response->method('getStatusCode')->willReturn(200);
+        $response->method('getBody')->willReturn($this->psr17Factory->createStream(json_encode([
+            'access_token' => '',
+            'expires_in' => 3600,
+        ])));
+
+        $this->httpClient->expects($this->once())->method('sendRequest')->willReturn($response);
+
+        $provider = $this->createProvider();
+
+        $this->expectException(\CodeQ\OAuthSymfonyMailer\Exception\OAuthTokenResponseException::class);
+        $this->expectExceptionMessage('access_token is empty');
+        $provider->fetchToken();
+    }
+
+    public function testFetchTokenClampsNegativeExpiresInToZero(): void
+    {
+        $response = $this->createMock(ResponseInterface::class);
+        $response->method('getStatusCode')->willReturn(200);
+        $response->method('getBody')->willReturn($this->psr17Factory->createStream(json_encode([
+            'access_token' => 'abc123',
+            'expires_in' => -10,
+        ])));
+
+        $this->httpClient->expects($this->once())->method('sendRequest')->willReturn($response);
+
+        $provider = $this->createProvider();
+        [$token, $ttl] = $provider->fetchToken();
+
+        $this->assertSame('abc123', $token);
+        $this->assertSame(0, $ttl);
     }
 }
